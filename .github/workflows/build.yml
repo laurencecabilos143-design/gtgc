@@ -1,39 +1,121 @@
-name: Build Northwood
+name: "Build & deploy from ZIP"
 
 on:
   push:
-    branches: [ main ]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
   contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
 
 jobs:
   build:
+    name: Unzip & build
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
         with:
-          distribution: temurin
-          java-version: "17"
+          node-version: 24
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Find and unzip the project
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE=$(find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*' | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "::error::No .zip found. Upload your project ZIP to the repository root."
+            exit 1
+          fi
+          echo "Found: $ZIP_FILE"
+
+          rm -rf app
+          mkdir -p app
+          unzip -q "$ZIP_FILE" -d app
+          rm -rf app/__MACOSX app/.DS_Store
+
+          # If the ZIP has one outer folder, flatten it into app/
+          TOP_LEVEL=$(find app -mindepth 1 -maxdepth 1 | wc -l)
+          ONLY_FOLDER=$(find app -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          if [ "$TOP_LEVEL" -eq 1 ] && [ -n "$ONLY_FOLDER" ]; then
+            shopt -s dotglob
+            mv "$ONLY_FOLDER"/* app/
+            rmdir "$ONLY_FOLDER"
+          fi
+
+          if [ ! -f app/package.json ]; then
+            echo "::error::package.json not found. Zip the folder that contains package.json."
+            find app -maxdepth 2 -type f | head -n 20 || true
+            exit 1
+          fi
+
+      - name: Install dependencies
+        working-directory: app
+        run: |
+          set -euo pipefail
+          if [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then
+            corepack enable
+            yarn install
+          elif [ -f package-lock.json ]; then
+            npm ci || npm install
+          else
+            npm install
+          fi
+
+      - name: Build site
+        working-directory: app
+        run: |
+          set -euo pipefail
+          # Relative paths keep Vite assets working on any GitHub Pages URL.
+          if node -e "const p=require('./package.json'); const d={...p.dependencies,...p.devDependencies}; process.exit(d.vite ? 0 : 1)"; then
+            npx --no-install vite build --base=./
+          else
+            npm run build
+          fi
+
+      - name: Collect site files
+        working-directory: app
+        run: |
+          set -euo pipefail
+          for folder in dist build out; do
+            if [ -d "$folder" ]; then
+              echo "Using $folder/ as the deployed site"
+              rm -rf ../site
+              cp -R "$folder" ../site
+              exit 0
+            fi
+          done
+          echo "::error::No dist, build or out folder found after the build."
+          exit 1
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
         with:
-          gradle-version: "8.1.1"
+          path: site
 
-      - name: Build Northwood
-        run: gradle build --stacktrace --no-daemon
-
-      - name: Upload the jar
-        uses: actions/upload-artifact@v4
-        with:
-          name: northwood-jar
-          path: build/libs/*.jar
-          if-no-files-found: error
-          retention-days: 30
-          
+  deploy:
+    name: Deploy website
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
