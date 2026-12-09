@@ -1,121 +1,161 @@
-name: "Build & deploy from ZIP"
+name: Build APK from ZIP
 
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      gradle_version:
+        description: "Used only if the ZIP has no gradlew wrapper"
+        default: "8.9"
+        required: false
+      java_version:
+        description: "Use 21 if the build needs it"
+        default: "17"
+        required: false
 
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: write
 
 concurrency:
-  group: github-pages
-  cancel-in-progress: false
+  group: apk-build
+  cancel-in-progress: true
+
+env:
+  GRADLE_VERSION: ${{ github.event.inputs.gradle_version || '8.9' }}
+  JAVA_VERSION: ${{ github.event.inputs.java_version || '17' }}
 
 jobs:
   build:
-    name: Unzip & build
+    name: Unzip & build APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
       - name: Find and unzip the project
+        id: project
         run: |
           set -euo pipefail
 
-          ZIP_FILE=$(find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*' | head -n 1)
+          ZIP_FILE=$(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | head -n 1)
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::No .zip found. Upload your project ZIP to the repository root."
+            echo "::error::No .zip found. Upload your ZIP to the repository root."
             exit 1
           fi
           echo "Found: $ZIP_FILE"
 
-          rm -rf app
-          mkdir -p app
-          unzip -q "$ZIP_FILE" -d app
-          rm -rf app/__MACOSX app/.DS_Store
+          rm -rf project
+          mkdir -p project
+          unzip -q "$ZIP_FILE" -d project
+          rm -rf project/__MACOSX project/.DS_Store
 
-          # If the ZIP has one outer folder, flatten it into app/
-          TOP_LEVEL=$(find app -mindepth 1 -maxdepth 1 | wc -l)
-          ONLY_FOLDER=$(find app -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          # A ZIP with one outer folder gets flattened so the Gradle
+          # files sit directly in project/
+          TOP_LEVEL=$(find project -mindepth 1 -maxdepth 1 | wc -l)
+          ONLY_FOLDER=$(find project -mindepth 1 -maxdepth 1 -type d | head -n 1)
           if [ "$TOP_LEVEL" -eq 1 ] && [ -n "$ONLY_FOLDER" ]; then
             shopt -s dotglob
-            mv "$ONLY_FOLDER"/* app/
+            mv "$ONLY_FOLDER"/* project/
             rmdir "$ONLY_FOLDER"
           fi
 
-          if [ ! -f app/package.json ]; then
-            echo "::error::package.json not found. Zip the folder that contains package.json."
-            find app -maxdepth 2 -type f | head -n 20 || true
+          echo "--- Extracted files (top 3 levels) ---"
+          find project -maxdepth 3 -type f | sort | head -n 80
+
+          if [ ! -f project/settings.gradle ] \
+            && [ ! -f project/settings.gradle.kts ] \
+            && [ ! -f project/build.gradle ] \
+            && [ ! -f project/build.gradle.kts ]; then
+            echo "::error::No Gradle project found. The ZIP must contain settings.gradle or build.gradle."
             exit 1
           fi
 
-      - name: Install dependencies
-        working-directory: app
-        run: |
-          set -euo pipefail
-          if [ -f pnpm-lock.yaml ]; then
-            corepack enable
-            pnpm install --frozen-lockfile
-          elif [ -f yarn.lock ]; then
-            corepack enable
-            yarn install
-          elif [ -f package-lock.json ]; then
-            npm ci || npm install
+          if [ -x project/gradlew ]; then
+            chmod +x project/gradlew
+            echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
+            echo "Using the ZIP's Gradle wrapper."
           else
-            npm install
+            echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::This ZIP has no gradlew. Falling back to Gradle $GRADLE_VERSION."
           fi
 
-      - name: Build site
-        working-directory: app
-        run: |
-          set -euo pipefail
-          # Relative paths keep Vite assets working on any GitHub Pages URL.
-          if node -e "const p=require('./package.json'); const d={...p.dependencies,...p.devDependencies}; process.exit(d.vite ? 0 : 1)"; then
-            npx --no-install vite build --base=./
+          if grep -Rqs \
+            --include='build.gradle' --include='build.gradle.kts' \
+            --exclude-dir=build --exclude-dir=.gradle \
+            -E 'com\.android\.(application|library)' project; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            echo "Android project detected."
           else
-            npm run build
+            echo "android=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No Android plugin found. Trying a plain Gradle build."
           fi
 
-      - name: Collect site files
-        working-directory: app
-        run: |
-          set -euo pipefail
-          for folder in dist build out; do
-            if [ -d "$folder" ]; then
-              echo "Using $folder/ as the deployed site"
-              rm -rf ../site
-              cp -R "$folder" ../site
-              exit 0
-            fi
-          done
-          echo "::error::No dist, build or out folder found after the build."
-          exit 1
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v6
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v5
+      - name: Set up Java
+        uses: actions/setup-java@v6
         with:
-          path: site
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
 
-  deploy:
-    name: Deploy website
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5
+      - name: Set up Android SDK
+        if: steps.project.outputs.android == 'true'
+        uses: android-actions/setup-android@v4
+
+      - name: Set up Gradle
+        if: steps.project.outputs.has_wrapper == 'false'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Build debug APK
+        working-directory: project
+        env:
+          HAS_WRAPPER: ${{ steps.project.outputs.has_wrapper }}
+          IS_ANDROID: ${{ steps.project.outputs.android }}
+        run: |
+          set -euo pipefail
+          GRADLE_TASKS="assembleDebug"
+          if [ "$HAS_WRAPPER" = "true" ]; then
+            GRADLE="./gradlew"
+          else
+            GRADLE="gradle"
+          fi
+
+          if [ "$IS_ANDROID" = "false" ]; then
+            GRADLE_TASKS="assemble"
+          fi
+
+          echo "Running: $GRADLE $GRADLE_TASKS"
+          $GRADLE $GRADLE_TASKS --no-daemon --stacktrace
+
+      - name: Collect APKs
+        run: |
+          set -euo pipefail
+          rm -rf artifacts
+          mkdir -p artifacts
+          while IFS= read -r -d '' apk; do
+            cp "$apk" "artifacts/$(basename "$apk")"
+          done < <(find project -type f -name '*.apk' -path '*/outputs/*' -print0)
+
+          if [ -z "$(ls -A artifacts)" ]; then
+            echo "::error::The build finished but produced no APK."
+            exit 1
+          fi
+          ls -lh artifacts
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: debug-apk
+          path: artifacts/*.apk
+          if-no-files-found: error
+
+      - name: Attach APK to a GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: apk-latest
+          name: Latest APK
+          body: "Debug APK built automatically from the uploaded ZIP."
+          files: artifacts/*.apk
+          make_latest: true
+          fail_on_unmatched_files: true
