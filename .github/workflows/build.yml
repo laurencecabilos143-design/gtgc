@@ -33,14 +33,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Find and unzip the project
+      - name: Unzip and check for an Android app
         id: project
         run: |
           set -euo pipefail
 
           ZIP_FILE=$(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | head -n 1)
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::No .zip found. Upload your ZIP to the repository root."
+            echo "::error title=No ZIP found::Upload your Android project ZIP to the repository root."
             exit 1
           fi
           echo "Found: $ZIP_FILE"
@@ -50,8 +50,7 @@ jobs:
           unzip -q "$ZIP_FILE" -d project
           rm -rf project/__MACOSX project/.DS_Store
 
-          # A ZIP with one outer folder gets flattened so the Gradle
-          # files sit directly in project/
+          # ZIPs from a phone often wrap everything in one folder. Flatten it.
           TOP_LEVEL=$(find project -mindepth 1 -maxdepth 1 | wc -l)
           ONLY_FOLDER=$(find project -mindepth 1 -maxdepth 1 -type d | head -n 1)
           if [ "$TOP_LEVEL" -eq 1 ] && [ -n "$ONLY_FOLDER" ]; then
@@ -60,35 +59,90 @@ jobs:
             rmdir "$ONLY_FOLDER"
           fi
 
-          echo "--- Extracted files (top 3 levels) ---"
-          find project -maxdepth 3 -type f | sort | head -n 80
+          echo "--- Gradle files found ---"
+          find project -maxdepth 3 \
+            \( -name 'settings.gradle*' -o -name 'build.gradle*' \
+               -o -name 'gradle.properties' -o -name 'gradlew' \
+               -o -name 'AndroidManifest.xml' \) \
+            -not -path '*/build/*' | sort || true
 
           if [ ! -f project/settings.gradle ] \
             && [ ! -f project/settings.gradle.kts ] \
             && [ ! -f project/build.gradle ] \
             && [ ! -f project/build.gradle.kts ]; then
-            echo "::error::No Gradle project found. The ZIP must contain settings.gradle or build.gradle."
+            echo "::error title=No Gradle project in this ZIP::Expected settings.gradle, settings.gradle.kts, build.gradle or build.gradle.kts. The ZIP was extracted, but it is not a Gradle project."
             exit 1
           fi
+
+          # Find the module that applies the Android application plugin.
+          APP_MODULE=""
+          while IFS= read -r -d '' file; do
+            if grep -Eq "com\.android\.application|androidApplication" "$file"; then
+              APP_MODULE="$(dirname "$file")"
+              break
+            fi
+          done < <(find project -type f \
+            \( -name 'build.gradle' -o -name 'build.gradle.kts' \) \
+            -not -path '*/build/*' -not -path '*/.gradle/*' -print0)
+
+          # Version catalogs can hide the plugin id. A manifest also proves an app module.
+          if [ -z "$APP_MODULE" ]; then
+            MANIFEST=$(find project -type f -path '*/src/main/AndroidManifest.xml' \
+              -not -path '*/build/*' | head -n 1)
+            if [ -n "$MANIFEST" ]; then
+              APP_MODULE="${MANIFEST%/src/main/AndroidManifest.xml}"
+            fi
+          fi
+
+          MANIFEST_COUNT=$(find project -type f -name 'AndroidManifest.xml' \
+            -not -path '*/build/*' | wc -l | tr -d ' ')
+
+          if [ -z "$APP_MODULE" ]; then
+            echo "--- settings.gradle ---"
+            cat project/settings.gradle 2>/dev/null || cat project/settings.gradle.kts 2>/dev/null || true
+            echo "--- root build.gradle ---"
+            cat project/build.gradle 2>/dev/null || cat project/build.gradle.kts 2>/dev/null || true
+
+            {
+              echo "## No APK can be built from this ZIP"
+              echo ""
+              echo "Gradle ran, but this archive has no Android application module."
+              echo ""
+              echo "| Check | Result |"
+              echo "| --- | --- |"
+              echo "| \`com.android.application\` plugin | not found |"
+              echo "| \`AndroidManifest.xml\` files | $MANIFEST_COUNT |"
+              echo "| \`app/src\` sources | $([ -d project/app/src ] && echo present || echo missing) |"
+              echo ""
+              echo "A build kit cannot produce an APK. The ZIP must contain the app itself:"
+              echo ""
+              echo '```'
+              echo "settings.gradle"
+              echo "build.gradle"
+              echo "app/build.gradle                      # id 'com.android.application'"
+              echo "app/src/main/AndroidManifest.xml"
+              echo "app/src/main/java/...                 # your sources"
+              echo "gradlew"
+              echo "gradle/wrapper/gradle-wrapper.properties"
+              echo '```'
+              echo ""
+              echo "Upload the full Android project folder and run the workflow again."
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            echo "::error title=No Android app module in this ZIP::No build file applies com.android.application and only $MANIFEST_COUNT manifest file(s) were found. This is why Gradle's assemble task succeeds without creating an APK. Upload the full Android project folder (app/build.gradle with com.android.application + app/src/main/AndroidManifest.xml)."
+            exit 1
+          fi
+
+          echo "Android app module: $APP_MODULE"
+          echo "app_module=$APP_MODULE" >> "$GITHUB_OUTPUT"
 
           if [ -x project/gradlew ]; then
             chmod +x project/gradlew
             echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
-            echo "Using the ZIP's Gradle wrapper."
+            echo "Using the Gradle wrapper included in the ZIP."
           else
             echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::This ZIP has no gradlew. Falling back to Gradle $GRADLE_VERSION."
-          fi
-
-          if grep -Rqs \
-            --include='build.gradle' --include='build.gradle.kts' \
-            --exclude-dir=build --exclude-dir=.gradle \
-            -E 'com\.android\.(application|library)' project; then
-            echo "android=true" >> "$GITHUB_OUTPUT"
-            echo "Android project detected."
-          else
-            echo "android=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::No Android plugin found. Trying a plain Gradle build."
+            echo "::warning title=No gradlew in the ZIP::Installing Gradle $GRADLE_VERSION instead."
           fi
 
       - name: Set up Java
@@ -98,12 +152,11 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
 
       - name: Set up Android SDK
-        if: steps.project.outputs.android == 'true'
         uses: android-actions/setup-android@v4
 
       - name: Set up Gradle
         if: steps.project.outputs.has_wrapper == 'false'
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
 
@@ -111,37 +164,43 @@ jobs:
         working-directory: project
         env:
           HAS_WRAPPER: ${{ steps.project.outputs.has_wrapper }}
-          IS_ANDROID: ${{ steps.project.outputs.android }}
         run: |
           set -euo pipefail
-          GRADLE_TASKS="assembleDebug"
           if [ "$HAS_WRAPPER" = "true" ]; then
             GRADLE="./gradlew"
           else
             GRADLE="gradle"
           fi
-
-          if [ "$IS_ANDROID" = "false" ]; then
-            GRADLE_TASKS="assemble"
-          fi
-
-          echo "Running: $GRADLE $GRADLE_TASKS"
-          $GRADLE $GRADLE_TASKS --no-daemon --stacktrace
+          echo "Running: $GRADLE assembleDebug"
+          $GRADLE assembleDebug --no-daemon --stacktrace
 
       - name: Collect APKs
         run: |
           set -euo pipefail
           rm -rf artifacts
           mkdir -p artifacts
+
           while IFS= read -r -d '' apk; do
-            cp "$apk" "artifacts/$(basename "$apk")"
-          done < <(find project -type f -name '*.apk' -path '*/outputs/*' -print0)
+            relative="${apk#project/}"
+            name=$(echo "$relative" | tr '/' '-')
+            cp "$apk" "artifacts/$name"
+            echo "Collected: $relative"
+          done < <(find project -type f -name '*.apk' -path '*/build/outputs/*' -print0)
 
           if [ -z "$(ls -A artifacts)" ]; then
-            echo "::error::The build finished but produced no APK."
+            echo "--- build folders that exist ---"
+            find project -type d -name build -not -path '*/build/*' | head -n 20 || true
+            echo "::error title=Gradle succeeded but produced no APK::An Android manifest was found, but no *.apk exists under any build/outputs folder. Check the ':app:assembleDebug' output in the log above. Common causes: the app module is excluded in settings.gradle, the build type is not debug, or the manifest belongs to a library module."
             exit 1
           fi
+
+          echo "APK files ready:"
           ls -lh artifacts
+          {
+            echo "## APK built successfully"
+            echo ""
+            find artifacts -type f -name '*.apk' -printf '| `%f` | %s bytes |\n'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
@@ -154,7 +213,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: apk-latest
-          name: Latest APK
+          name: Latest debug APK
           body: "Debug APK built automatically from the uploaded ZIP."
           files: artifacts/*.apk
           make_latest: true
